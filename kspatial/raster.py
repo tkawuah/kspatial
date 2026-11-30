@@ -1,122 +1,199 @@
-# -*- coding: utf-8 -*-
-"""
-Created on Sun Dec 12 17:37:44 2021
+"""General raster I/O and processing utilities."""
 
-@author: Awuah
-"""
+from __future__ import annotations
+
+import os
 
 import numpy as np
-from osgeo import gdal, gdal_array
+import rasterio
+from rasterio.enums import Resampling
+from rasterio.warp import reproject
+from rasterio.windows import Window
+
+__all__ = ["tiff_to_array", "array_to_tiff", "split_raster", "resample"]
 
 
-def tiff_to_array(input_file, dim_ordering = 'channels_last', dtype = 'float32'):
-     ''' Converts image to array.
-     input_file: (str) path to image file.
-     '''
-     input_file = gdal.Open(input_file)
-     bands = [input_file.GetRasterBand(i) for i in range(1, input_file.RasterCount + 1)]
-     arr = np.array([gdal_array.BandReadAsArray(band) for band in bands]).astype(dtype)
-     if dim_ordering == 'channels_last':
-          arr = np.transpose(arr, [1,2,0])
-     return arr
+def tiff_to_array(input_file: str, dim_ordering: str = "channels_last", dtype: str = "float32") -> np.ndarray:
+    """Read every band of a raster into a 3-D array.
+
+    Parameters
+    ----------
+    input_file : str
+        Path to the raster.
+    dim_ordering : {"channels_last", "channels_first"}
+        ``(rows, cols, bands)`` or ``(bands, rows, cols)``.
+    dtype : str
+        Output data type.
+    """
+    if dim_ordering not in ("channels_last", "channels_first"):
+        raise ValueError(f"dim_ordering must be 'channels_last' or 'channels_first', got {dim_ordering!r}")
+    with rasterio.open(input_file) as src:
+        arr = src.read(out_dtype=dtype)
+    if dim_ordering == "channels_last":
+        arr = np.moveaxis(arr, 0, -1)
+    return arr
 
 
-def array_to_tiff(array, src_raster, dst_filename):
-     '''Converts n-dimensional array to raster in tif format.
-     For a single band 3-D array (i.e. len(array.shape)=3), reshape such that len(array.shape) = 2.
-     array: (numpy array) n-dimensional array to be converted.
-     src_raster: (str) path to source/reference raster from which metadata is taken.
-     dst_filename: (str) ouput filename or path to output file.
-     '''
-     #open source raster
-     src = gdal.Open(src_raster)
+def array_to_tiff(
+    array: np.ndarray,
+    src_raster: str,
+    dst_filename: str,
+    dim_ordering: str = "channels_last",
+    nodata: float | None = None,
+    overviews: bool = True,
+) -> None:
+    """Write an array to a GeoTIFF, taking the CRS and geotransform from a reference raster.
 
-     #get metadata
-     geo_trans = src.GetGeoTransform()
-     proj = src.GetProjection()
+    Parameters
+    ----------
+    array : ndarray
+        2-D ``(rows, cols)`` or 3-D array, in the layout given by ``dim_ordering``.
+    src_raster : str
+        Reference raster supplying the CRS and geotransform. The array must
+        cover the same grid.
+    dst_filename : str
+        Output path.
+    dim_ordering : {"channels_last", "channels_first"}
+        Layout of a 3-D ``array``.
+    nodata : float, optional
+        Nodata value to record in the output.
+    overviews : bool
+        Build overviews (pyramid layers) for faster display in GIS software.
+    """
+    array = np.asarray(array)
+    if array.ndim == 2:
+        array = array[None]
+    elif array.ndim == 3:
+        if dim_ordering == "channels_last":
+            array = np.moveaxis(array, -1, 0)
+    else:
+        raise ValueError(f"array must be 2-D or 3-D, got shape {array.shape}")
 
-     #get array data type
-     dtype = str(array.dtype)
-     datatype_mapping = {'byte': gdal.GDT_Byte, 'uint8': gdal.GDT_Byte, 'uint16': gdal.GDT_UInt16,
-                          'int8': gdal.GDT_Byte, 'int16': gdal.GDT_Int16, 'int32': gdal.GDT_Int32,
-                          'uint32': gdal.GDT_UInt32, 'float32': gdal.GDT_Float32, 'float64':gdal.GDT_Float64}
+    count, height, width = array.shape
+    with rasterio.open(src_raster) as src:
+        crs, transform = src.crs, src.transform
+        if (height, width) != (src.height, src.width):
+            raise ValueError(
+                f"Array grid {(height, width)} does not match reference raster {(src.height, src.width)}. "
+                "Check dim_ordering."
+            )
 
-     #create empty raster and write array values into it
-     driver = gdal.GetDriverByName('GTiff')
-     if len(array.shape) == 2:
-          out_ds = driver.Create(dst_filename, array.shape[0], array.shape[1], 1, datatype_mapping[dtype])
-          out_ds.GetRasterBand(1).WriteArray(array)
-          #apply transformation and projection
-          out_ds.SetGeoTransform(geo_trans)
-          out_ds.SetProjection(proj)
-          # write to disk
-          out_ds.FlushCache()
-     elif len(array.shape) == 3:
-          out_ds = driver.Create(dst_filename, array.shape[0], array.shape[1], array.shape[2], datatype_mapping[dtype])
-          for i in range(0, array.shape[2]):
-               out_ds.GetRasterBand(i+1).WriteArray(array[:,:,i])
-          #apply transformation and projection
-          out_ds.SetGeoTransform(geo_trans)
-          out_ds.SetProjection(proj)
-          # write to disk
-          out_ds.FlushCache()
-          #compute statistics
-          for i in range(0, array.shape[2]):
-               out_ds.GetRasterBand(i+1).ComputeStatistics(False)
-          #build overviews/pyramid layers
-          out_ds.BuildOverviews('average', [2,4,8,16,32])
-
-     out_ds = None
-
-
-def split_raster(input_file, x, y, output_folder):
-     '''Splits raster into smaller chunks according to specified divisions in rows and columns
-     input_file: (str) path to image file to be split.
-     x: (int) number of row divisions.
-     y: (int) number of column divisions.
-     output_folder: (str) path to destination folder where image chunks are stored.
-     '''
-     #open input raster and get transformation
-     inRaster = gdal.Open(input_file)
-     geoTrans = inRaster.GetGeoTransform()
-
-     #get upper left corner coordinates and raster resolution
-     x_min = geoTrans[0]
-     y_max = geoTrans[3]
-     res = geoTrans[1]
-
-     #get raster width and height
-     width = res * inRaster.RasterXSize
-     height = res * inRaster.RasterYSize
-
-     #size of sigle division
-     x_size = width/x
-     y_size = height/y
-
-     #list of xy coordinates
-     x_steps = [x_min + x_size * i for i in range(x+1)]
-     y_steps = [y_max - y_size * i for i in range(y+1)]
-
-     #get raster divisions and save to file
-     for i in range(x):
-          for j in range(y):
-               xmin = x_steps[i]
-               xmax = x_steps[i+1]
-               ymax = y_steps[j]
-               ymin = y_steps[j+1]
-
-               gdal.Translate(output_folder+'/tile'+str(i)+str(j)+'.tif', inRaster,
-                         projWin = (xmin, ymax, xmax, ymin))
-     inRaster = None
+    profile = dict(
+        driver="GTiff",
+        width=width,
+        height=height,
+        count=count,
+        dtype=array.dtype.name,
+        crs=crs,
+        transform=transform,
+        nodata=nodata,
+        compress="deflate",
+        BIGTIFF="IF_SAFER",
+    )
+    with rasterio.open(dst_filename, "w", **profile) as dst:
+        dst.write(array)
+        if overviews:
+            factors = [f for f in (2, 4, 8, 16, 32) if min(width, height) // f >= 1]
+            if factors:
+                dst.build_overviews(factors, Resampling.average)
 
 
-def resample(refDs, inDs, dst_filename, resample_Alg = gdal.GRA_NearestNeighbour):
-     in_ds = gdal.Open(inDs)
-     ref_ds = gdal.Open(refDs)
-     ref_width = ref_ds.RasterXSize
-     ref_height = ref_ds.RasterYSize
-     warp_options = gdal.WarpOptions(format='GTiff', width=ref_width, height=ref_height, resampleAlg=resample_Alg)
-     out_ds = gdal.Warp(dst_filename, in_ds, options= warp_options)
-     in_ds = None
-     ref_ds = None
-     return out_ds
+def split_raster(input_file: str, x: int, y: int, output_folder: str) -> list[str]:
+    """Split a raster into an ``x`` by ``y`` grid of tiles.
+
+    The tiles share pixel edges exactly and together cover the whole raster.
+
+    Note: :func:`kspatial.fusion.pansharpen` already processes large images
+    block by block, so you don't need to split images before fusing them.
+    Fusing tiles separately would fit different statistics per tile and cause
+    seams.
+
+    Parameters
+    ----------
+    input_file : str
+        Raster to split.
+    x : int
+        Number of divisions along the x axis (columns).
+    y : int
+        Number of divisions along the y axis (rows).
+    output_folder : str
+        Destination folder, created if needed. Tiles are named
+        ``tile_{i}_{j}.tif``, where ``i`` is the column index and ``j`` the row
+        index, counted from the upper-left.
+
+    Returns
+    -------
+    list of str
+        Paths of the written tiles.
+    """
+    os.makedirs(output_folder, exist_ok=True)
+    paths = []
+    with rasterio.open(input_file) as src:
+        col_edges = np.linspace(0, src.width, x + 1).round().astype(int)
+        row_edges = np.linspace(0, src.height, y + 1).round().astype(int)
+        profile = src.profile.copy()
+        for i in range(x):
+            for j in range(y):
+                window = Window(
+                    col_edges[i], row_edges[j], col_edges[i + 1] - col_edges[i], row_edges[j + 1] - row_edges[j]
+                )
+                profile.update(
+                    width=int(window.width), height=int(window.height), transform=src.window_transform(window)
+                )
+                # Block sizes copied from the source may not fit a small tile.
+                for key in ("blockxsize", "blockysize", "tiled"):
+                    profile.pop(key, None)
+                path = os.path.join(output_folder, f"tile_{i}_{j}.tif")
+                with rasterio.open(path, "w", **profile) as dst:
+                    dst.write(src.read(window=window))
+                paths.append(path)
+    return paths
+
+
+def resample(
+    ref_path: str,
+    src_path: str,
+    dst_path: str,
+    resampling: str | Resampling = "nearest",
+) -> str:
+    """Reproject and resample a raster onto the grid of a reference raster.
+
+    The output has exactly the reference's CRS, geotransform, width and
+    height, so the two can be compared pixel by pixel.
+
+    Parameters
+    ----------
+    ref_path : str
+        Raster whose grid the output should match.
+    src_path : str
+        Raster to resample.
+    dst_path : str
+        Output path.
+    resampling : str or rasterio.enums.Resampling
+        Resampling kernel, e.g. ``"nearest"``, ``"bilinear"``, ``"cubic"`` or
+        ``"average"``.
+
+    Returns
+    -------
+    str
+        ``dst_path``.
+    """
+    if isinstance(resampling, str):
+        resampling = Resampling[resampling]
+    with rasterio.open(ref_path) as ref, rasterio.open(src_path) as src:
+        profile = src.profile.copy()
+        for key in ("blockxsize", "blockysize", "tiled"):
+            profile.pop(key, None)
+        profile.update(
+            driver="GTiff", crs=ref.crs, transform=ref.transform, width=ref.width, height=ref.height,
+            BIGTIFF="IF_SAFER",
+        )
+        with rasterio.open(dst_path, "w", **profile) as dst:
+            for b in range(1, src.count + 1):
+                reproject(
+                    source=rasterio.band(src, b),
+                    destination=rasterio.band(dst, b),
+                    resampling=resampling,
+                )
+            dst.descriptions = src.descriptions
+    return dst_path
