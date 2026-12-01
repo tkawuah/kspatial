@@ -184,6 +184,7 @@ def resample(
         profile = src.profile.copy()
         for key in ("blockxsize", "blockysize", "tiled"):
             profile.pop(key, None)
+        profile.setdefault("compress", "deflate")
         profile.update(
             driver="GTiff", crs=ref.crs, transform=ref.transform, width=ref.width, height=ref.height,
             BIGTIFF="IF_SAFER",
